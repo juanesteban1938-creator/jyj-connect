@@ -180,18 +180,46 @@ app.post('/api/send-email', checkApiKey, async (req, res) => {
 
 app.post('/send-service-notification', checkApiKey, async (req, res) => {
     if (connectionStatus !== 'connected') return res.status(503).json({ error: 'Nova desconectada' });
+    
     try {
         const d = req.body;
-        const smart = await getSmartInfo(d.origen, d.destino);
-        const jid = `${String(d.clienteTelefono).replace(/\D/g, '')}@s.whatsapp.net`;
         
+        // 1. Blindaje de Número de Teléfono
+        const cleanPhone = String(d.clienteTelefono || '').replace(/\D/g, '');
+        if (!cleanPhone || cleanPhone.length < 10) {
+            return res.status(400).json({ error: 'Número de teléfono inválido o vacío' });
+        }
+        
+        const fullPhone = cleanPhone.length === 10 ? '57' + cleanPhone : cleanPhone;
+        
+        // 2. Resolución de JID con onWhatsApp
+        let targetJid = `${fullPhone}@s.whatsapp.net`;
+        try {
+            const [waResult] = await sock.onWhatsApp(targetJid);
+            if (waResult?.exists && waResult?.jid) {
+                targetJid = waResult.jid;
+            }
+        } catch (e) {
+            console.warn('[Nova-Debug] No se pudo validar onWhatsApp para cliente:', e.message);
+        }
+
+        // 3. Obtención de datos "Smart"
+        const smart = await getSmartInfo(d.origen, d.destino);
+        
+        // 4. Preparación de variables de mensaje (Normalización)
         const fecha = d.fecha || 'Por confirmar';
         const hora = formatTime12h(d.hora) || 'Por confirmar';
         const placa = d.placa || 'Por confirmar';
         const conductor = d.conductor || 'Por confirmar';
         const contacto = d.telefonoConductor || 'Por confirmar';
+        
+        const climaTexto = (smart?.climaTemp !== '--' && smart?.climaEstado !== 'Despejado') 
+            ? `${smart.climaTemp}°C - ${smart.climaEstado}` 
+            : 'No disponible';
+            
+        const recomendacion = smart?.recomendacion || 'Te recomendamos estar listo 10 minutos antes.';
 
-        const text = `¡Hola, *${d.clienteNombre}*! 👋
+        const text = `¡Hola, *${d.clienteNombre || 'Cliente'}*! 👋
 
 Soy Nova, asistente virtual de Transportes Especiales J&J 🚐
 
@@ -199,26 +227,37 @@ Tu servicio ha sido programado:
 ___________________________
 📅 *Fecha:* ${fecha}
 ⏰ *Hora:* ${hora}
-📍 *Origen:* ${d.origen}
-🏁 *Destino:* ${d.destino}
+📍 *Origen:* ${d.origen || 'Por confirmar'}
+🏁 *Destino:* ${d.destino || 'Por confirmar'}
 🚗 *Placa:* ${placa}
 👤 *Conductor:* ${conductor}
 📞 *Contacto:* ${contacto}
 ___________________________
-🛣️ *Distancia:* ${smart.distancia}
-⏳ *Tiempo est:* ${smart.tiempo}
-🌤️ *Clima destino:* ${smart.climaTemp}°C - ${smart.climaEstado}
-💡 *Sugerencia:* ${smart.recomendacion}
+🛣️ *Distancia:* ${smart.distancia || 'N/A'}
+⏳ *Tiempo est:* ${smart.tiempo || 'N/A'}
+🌤️ *Clima destino:* ${climaTexto}
+💡 *Sugerencia:* ${recomendacion}
 
 Por favor estar listo 10 minutos antes. 🙏
 ¡Gracias por elegirnos! 🌟
 
 *Transportes Especiales J&J*`;
 
-        const sent = await sock.sendMessage(jid, { text });
+        if (!text.trim()) throw new Error('Cuerpo de mensaje malformado');
+
+        // 5. Envío y Caché
+        const sent = await sock.sendMessage(targetJid, { text });
         if (sent) msgRetryCache.set(sent.key.id, sent.message);
+        
         res.json({ success: true });
-    } catch (e) { res.status(500).json({ error: e.message }); }
+    } catch (err) {
+        console.error('[Nova-Error] Fallo crítico al notificar cliente:', {
+            message: err?.message,
+            output: err?.output,
+            data: err?.data
+        });
+        res.status(500).json({ error: err.message || 'Error interno al enviar mensaje' });
+    }
 });
 
 app.post('/notify-driver', checkApiKey, async (req, res) => {
